@@ -5,13 +5,16 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 
 from bankcloud.database.models import SecurityEvent, SecurityAlert
-from bankcloud.detection.rules import detect_brute_force
+from bankcloud.detection.rules import (
+    detect_brute_force,
+    detect_unknown_username_brute_force,
+)
 
 
 def generate_alert_fingerprint(alert: dict) -> str:
     """
     Generate a deterministic SHA-256 fingerprint
-    for a brute-force incident.
+    for a security incident.
     """
     identity = (
         f"{alert['rule_id']}:"
@@ -31,6 +34,7 @@ def run_brute_force_detection(
     now = datetime.now(timezone.utc)
     cutoff_time = now - timedelta(minutes=window_minutes)
 
+    # Retrieve recent failed login events.
     events = (
         db.query(SecurityEvent)
         .filter(
@@ -41,6 +45,7 @@ def run_brute_force_detection(
         .all()
     )
 
+    # Rule 1: Brute-force attempts against known accounts.
     detected_alerts = detect_brute_force(
         events=events,
         threshold=threshold,
@@ -48,10 +53,21 @@ def run_brute_force_detection(
         now=now,
     )
 
+    # Rule 2: Unknown-username attempts grouped by source IP.
+    detected_alerts.extend(
+        detect_unknown_username_brute_force(
+            events=events,
+            threshold=threshold,
+            window_minutes=window_minutes,
+            now=now,
+        )
+    )
+
     persisted_alerts = []
 
     try:
         for alert in detected_alerts:
+
             fingerprint = generate_alert_fingerprint(alert)
 
             existing_alert = (
@@ -63,6 +79,8 @@ def run_brute_force_detection(
             )
 
             if existing_alert:
+
+                # Update an existing incident.
                 existing_alert.failed_attempts = alert["failed_attempts"]
                 existing_alert.threshold = alert["threshold"]
                 existing_alert.window_minutes = alert["window_minutes"]
@@ -82,6 +100,8 @@ def run_brute_force_detection(
                 })
 
             else:
+
+                # Create a new incident.
                 new_alert = SecurityAlert(
                     **alert,
                     fingerprint=fingerprint,

@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -6,8 +7,9 @@ from sqlalchemy.orm import Session
 from bankcloud.database.session import get_db
 from bankcloud.database.models import SecurityEvent
 from bankcloud.api.schemas import SecurityEventCreate, SecurityEventResponse
-from bankcloud.database.models import SecurityAlert
-from bankcloud.api.schemas import SecurityAlertResponse
+from bankcloud.detection.engine import run_brute_force_detection
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/api/v1/events",
@@ -39,14 +41,34 @@ def create_security_event(
         db.commit()
         db.refresh(db_event)
 
-        return db_event
-
     except Exception:
         db.rollback()
+        logger.exception("Failed to store security event.")
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to store security event.",
         )
+
+    # Run detection only after the event has been persisted.
+    if event.event_type == "login_failed":
+        try:
+            run_brute_force_detection(
+                db=db,
+                threshold=5,
+                window_minutes=5,
+            )
+
+        except Exception:
+            # The event is already stored.
+            # Detection failure must not discard the event.
+            logger.exception(
+                "Automatic brute-force detection failed."
+            )
+
+    return db_event
+
+
 @router.get(
     "/",
     response_model=list[SecurityEventResponse],
